@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-REPO_RAW_URL="${PNS_REPO_URL:-https://raw.githubusercontent.com/YOUR_USERNAME/pns/main/pns}"
+REPO_RAW_URL="${PNS_REPO_URL:-https://raw.githubusercontent.com/131hamoud/pnc/main/pns}"
 INSTALL_PATH="/usr/local/bin/pns"
 
 if [[ -t 1 ]]; then
@@ -70,28 +70,40 @@ install_dependencies() {
   ok "All required dependencies are installed."
 }
 
+PNS_TMP_FILE=""
+cleanup_tmp() {
+  if [[ -n "${PNS_TMP_FILE:-}" && -f "$PNS_TMP_FILE" ]]; then
+    rm -f "$PNS_TMP_FILE"
+  fi
+}
+
 install_binary() {
-  local tmp_file
-  tmp_file="$(mktemp)"
-  trap 'rm -f "$tmp_file"' EXIT
+  PNS_TMP_FILE="$(mktemp)"
+  trap cleanup_tmp EXIT
 
   if [[ -f "./pns" && -r "./pns" ]]; then
     info "Installing local ./pns to $INSTALL_PATH..."
-    cp "./pns" "$tmp_file"
+    cp "./pns" "$PNS_TMP_FILE"
   else
-    info "Downloading pns executable..."
+    info "Downloading pns executable from $REPO_RAW_URL..."
     if command -v curl >/dev/null 2>&1; then
-      curl -fsSL "$REPO_RAW_URL" -o "$tmp_file"
+      if ! curl -fsSL "$REPO_RAW_URL" -o "$PNS_TMP_FILE"; then
+        err "Failed to download pns from $REPO_RAW_URL"
+        exit 1
+      fi
     elif command -v wget >/dev/null 2>&1; then
-      wget -qO "$tmp_file" "$REPO_RAW_URL"
+      if ! wget -qO "$PNS_TMP_FILE" "$REPO_RAW_URL"; then
+        err "Failed to download pns from $REPO_RAW_URL"
+        exit 1
+      fi
     else
       err "Neither curl nor wget is available to download pns."
       exit 1
     fi
   fi
 
-  chmod +x "$tmp_file"
-  run_privileged install -m 0755 "$tmp_file" "$INSTALL_PATH"
+  chmod +x "$PNS_TMP_FILE"
+  run_privileged install -m 0755 "$PNS_TMP_FILE" "$INSTALL_PATH"
   ok "Installed pns to $INSTALL_PATH"
 }
 

@@ -4,7 +4,7 @@
 
 **Effortless wireless Android screen mirroring for Linux via terminal QR code.**
 
-[![Platform](https://img.shields.io/badge/Platform-Linux-000000?style=flat-square&logo=linux&logoColor=white)](https://github.com/YOUR_USERNAME/pns)
+[![Platform](https://img.shields.io/badge/Platform-Linux-000000?style=flat-square&logo=linux&logoColor=white)](https://github.com/131hamoud/pnc)
 [![Language](https://img.shields.io/badge/Shell-Pure%20Bash-2563EB?style=flat-square&logo=gnubash&logoColor=white)](./pns)
 [![Mirroring](https://img.shields.io/badge/Engine-adb%20%2B%20scrcpy-10B981?style=flat-square)](https://github.com/Genymobile/scrcpy)
 [![License](https://img.shields.io/badge/License-MIT-6B7280?style=flat-square)](./LICENSE)
@@ -18,7 +18,7 @@
 Install `pns` and all required dependencies (`adb`, `scrcpy`, `qrencode`, `avahi-utils`) on Linux with a single command:
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/YOUR_USERNAME/pns/main/install.sh | bash
+curl -sSL https://raw.githubusercontent.com/131hamoud/pnc/main/install.sh | bash
 ```
 
 <details>
@@ -29,8 +29,8 @@ curl -sSL https://raw.githubusercontent.com/YOUR_USERNAME/pns/main/install.sh | 
 To install manually from source:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/pns.git
-cd pns
+git clone https://github.com/131hamoud/pnc.git
+cd pnc
 chmod +x pns install.sh
 ./install.sh
 ```

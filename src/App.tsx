@@ -4,7 +4,7 @@ import { motion } from 'motion/react';
 import TerminalSimulator, { type CliCommand } from './components/TerminalSimulator';
 
 const INSTALL_COMMAND =
-  'curl -sSL https://raw.githubusercontent.com/<YOUR_USERNAME>/pns/main/install.sh | bash';
+  'curl -sSL https://raw.githubusercontent.com/131hamoud/pnc/main/install.sh | bash';
 
 const COMMAND_ROWS: Array<{
   command: CliCommand;
