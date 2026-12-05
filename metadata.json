@@ -1,0 +1,6 @@
+{
+  "name": "pns — Phone Screen CLI",
+  "description": "Effortless wireless Android screen mirroring for Linux via terminal QR code, automatic mDNS discovery, and scrcpy.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

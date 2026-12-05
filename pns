@@ -1,0 +1,592 @@
+#!/usr/bin/env bash
+# pns (Phone Screen) — Effortless wireless Android screen mirroring for Linux
+# Dependencies: adb, scrcpy, qrencode, tput (optional: avahi-browse for mDNS fallback)
+
+set -u
+
+readonly PNS_VERSION="1.0.0"
+readonly PAIR_TIMEOUT=120
+readonly CONNECT_TIMEOUT=20
+
+# ── Colors & Styling ──────────────────────────────────────────────────────────
+if [[ -t 1 ]] && command -v tput >/dev/null 2>&1 && [[ "$(tput colors 2>/dev/null || echo 0)" -ge 8 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_BLUE=$'\033[38;5;39m'
+  C_CYAN=$'\033[38;5;45m'
+  C_GREEN=$'\033[38;5;42m'
+  C_YELLOW=$'\033[38;5;220m'
+  C_RED=$'\033[38;5;203m'
+  C_GRAY=$'\033[38;5;244m'
+  C_WHITE=$'\033[38;5;255m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_BLUE="" C_CYAN=""
+  C_GREEN="" C_YELLOW="" C_RED="" C_GRAY="" C_WHITE=""
+fi
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+get_term_cols() {
+  local cols=""
+  if command -v tput >/dev/null 2>&1; then
+    cols="$(tput cols 2>/dev/null || true)"
+  fi
+  if [[ -z "$cols" || ! "$cols" =~ ^[0-9]+$ || "$cols" -lt 20 ]]; then
+    cols="${COLUMNS:-80}"
+  fi
+  echo "$cols"
+}
+
+strip_ansi() {
+  sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g'
+}
+
+visual_width() {
+  local plain
+  plain="$(printf '%s' "$1" | strip_ansi)"
+  local w
+  w="$(printf '%s\n' "$plain" | wc -L 2>/dev/null || echo "${#plain}")"
+  if [[ -z "$w" || ! "$w" =~ ^[0-9]+$ ]]; then
+    w=${#plain}
+  fi
+  echo "$w"
+}
+
+print_centered_line() {
+  local text="$1"
+  local term_cols
+  term_cols="$(get_term_cols)"
+  local len
+  len="$(visual_width "$text")"
+  local pad=0
+  if (( term_cols > len )); then
+    pad=$(( (term_cols - len) / 2 ))
+  fi
+  printf '%*s%s\n' "$pad" "" "$text"
+}
+
+print_info() {
+  printf '%s●%s %s\n' "$C_BLUE" "$C_RESET" "$1"
+}
+
+print_success() {
+  printf '%s✔%s %s\n' "$C_GREEN" "$C_RESET" "$1"
+}
+
+print_warn() {
+  printf '%s▲%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2
+}
+
+print_error() {
+  printf '%s✖%s %s\n' "$C_RED" "$C_RESET" "$1" >&2
+}
+
+rand_alnum() {
+  local length="${1:-10}"
+  LC_ALL=C tr -dc 'a-zA-Z0-9' </dev/urandom 2>/dev/null | head -c "$length" || printf '%s%s' "$$" "$(date +%s)"
+}
+
+rand_digits() {
+  local length="${1:-6}"
+  LC_ALL=C tr -dc '0-9' </dev/urandom 2>/dev/null | head -c "$length" || printf '482910'
+}
+
+check_dependencies() {
+  local missing=()
+  local cmd
+  for cmd in adb scrcpy qrencode; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing+=("$cmd")
+    fi
+  done
+
+  if (( ${#missing[@]} > 0 )); then
+    print_error "Missing required dependencies: ${C_BOLD}${missing[*]}${C_RESET}"
+    printf '\n' >&2
+    printf '  Install them via your package manager or re-run the installer:\n' >&2
+    printf '  %sDebian/Ubuntu:%s sudo apt install adb scrcpy qrencode avahi-utils\n' "$C_DIM" "$C_RESET" >&2
+    printf '  %sArch Linux:%s    sudo pacman -S android-tools scrcpy qrencode avahi\n' "$C_DIM" "$C_RESET" >&2
+    printf '  %sFedora:%s        sudo dnf install android-tools scrcpy qrencode avahi-tools\n' "$C_DIM" "$C_RESET" >&2
+    exit 1
+  fi
+}
+
+ensure_adb_server() {
+  # Enable Openscreen mDNS backend if available so `adb mdns services` works reliably
+  export ADB_MDNS_OPENSCREEN="${ADB_MDNS_OPENSCREEN:-1}"
+  adb start-server >/dev/null 2>&1 || true
+}
+
+get_connected_devices() {
+  adb devices -l 2>/dev/null | awk 'NR>1 && $2=="device" {print $0}'
+}
+
+get_unauthorized_devices() {
+  adb devices -l 2>/dev/null | awk 'NR>1 && $2=="unauthorized" {print $1}'
+}
+
+get_wireless_serials() {
+  adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && ($1 ~ /:/ || $1 ~ /_adb-tls-connect/) {print $1}'
+}
+
+# ── mDNS Discovery ────────────────────────────────────────────────────────────
+# Outputs "<ip>:<port>" for the requested mDNS service type:
+#   _adb-tls-pairing._tcp  or  _adb-tls-connect._tcp
+discover_mdns_endpoint() {
+  local service_type="$1"
+  local preferred_name="${2:-}"
+  local mdns_out=""
+  local endpoint=""
+
+  # 1. Primary: adb mdns services (prefer IPv4 first)
+  mdns_out="$(adb mdns services 2>/dev/null || true)"
+  if [[ -n "$mdns_out" ]]; then
+    if [[ -n "$preferred_name" ]]; then
+      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v name="$preferred_name" '
+        index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+      ')"
+      if [[ -z "$endpoint" ]]; then
+        endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v name="$preferred_name" '
+          index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /:[0-9]+$/ { print $NF; exit }
+        ')"
+      fi
+    fi
+    if [[ -z "$endpoint" ]]; then
+      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
+        index($0, svc) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+      ')"
+    fi
+    if [[ -z "$endpoint" ]]; then
+      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
+        index($0, svc) > 0 && $NF ~ /:[0-9]+$/ { print $NF; exit }
+      ')"
+    fi
+    if [[ -n "$endpoint" ]]; then
+      printf '%s\n' "$endpoint"
+      return 0
+    fi
+  fi
+
+  # 2. Fallback: avahi-browse (if installed and avahi-daemon is running)
+  if command -v avahi-browse >/dev/null 2>&1; then
+    local avahi_out=""
+    avahi_out="$(avahi-browse -rtp "$service_type" 2>/dev/null || true)"
+    if [[ -n "$avahi_out" ]]; then
+      if [[ -n "$preferred_name" ]]; then
+        endpoint="$(printf '%s\n' "$avahi_out" | awk -F';' -v name="$preferred_name" '
+          $1 == "=" && $3 == "IPv4" && index($4, name) > 0 && $8 != "" && $9 ~ /^[0-9]+$/ {
+            print $8 ":" $9; exit
+          }
+        ')"
+      fi
+      if [[ -z "$endpoint" ]]; then
+        endpoint="$(printf '%s\n' "$avahi_out" | awk -F';' '
+          $1 == "=" && $3 == "IPv4" && $8 != "" && $9 ~ /^[0-9]+$/ {
+            print $8 ":" $9; exit
+          }
+        ')"
+      fi
+      if [[ -n "$endpoint" ]]; then
+        printf '%s\n' "$endpoint"
+        return 0
+      fi
+    fi
+  fi
+
+  return 1
+}
+
+check_mdns_availability() {
+  local mdns_check
+  mdns_check="$(adb mdns check 2>&1 || true)"
+  if printf '%s' "$mdns_check" | grep -qiE 'disabled|error|not supported'; then
+    if ! command -v avahi-browse >/dev/null 2>&1; then
+      print_warn "ADB mDNS reported an issue and avahi-browse is not installed."
+      printf '  %sTip:%s Install avahi-utils and ensure avahi-daemon is running for automatic discovery.\n' "$C_DIM" "$C_RESET" >&2
+    fi
+  fi
+}
+
+# ── QR Code Rendering ─────────────────────────────────────────────────────────
+render_centered_qr() {
+  local payload="$1"
+  local qr_raw
+  qr_raw="$(qrencode -t ANSIUTF8 -m 2 "$payload")"
+
+  local term_cols
+  term_cols="$(get_term_cols)"
+
+  local first_line
+  first_line="$(printf '%s\n' "$qr_raw" | head -n 1)"
+  local qr_width
+  qr_width="$(visual_width "$first_line")"
+
+  local pad=0
+  if (( term_cols > qr_width )); then
+    pad=$(( (term_cols - qr_width) / 2 ))
+  fi
+
+  printf '\n'
+  while IFS= read -r line; do
+    printf '%*s%s\n' "$pad" "" "$line"
+  done <<< "$qr_raw"
+  printf '\n'
+}
+
+# ── Launch scrcpy Detached ────────────────────────────────────────────────────
+get_scrcpy_pids() {
+  {
+    pgrep -x scrcpy 2>/dev/null || true
+    pgrep -f '(^|/)scrcpy( |$)' 2>/dev/null || true
+  } | awk -v self="$$" '$1 != self && !seen[$1]++ { print $1 }'
+}
+
+launch_scrcpy() {
+  local fullscreen="${1:-false}"
+  local args=()
+
+  if [[ "$fullscreen" == "true" ]]; then
+    args+=("--fullscreen")
+  fi
+
+  # Check if scrcpy is already running
+  if [[ -n "$(get_scrcpy_pids)" ]]; then
+    print_warn "scrcpy is already running in the background."
+    printf '  Run %spns stop%s to close the existing window first.\n' "$C_BOLD" "$C_RESET"
+    return 0
+  fi
+
+  local scrcpy_pid=""
+  if (( ${#args[@]} > 0 )); then
+    nohup scrcpy "${args[@]}" >/dev/null 2>&1 &
+  else
+    nohup scrcpy >/dev/null 2>&1 &
+  fi
+  scrcpy_pid=$!
+  disown "$scrcpy_pid" 2>/dev/null || true
+
+  # Brief verification that process started
+  sleep 0.3
+  if kill -0 "$scrcpy_pid" 2>/dev/null || [[ -n "$(get_scrcpy_pids)" ]]; then
+    if [[ "$fullscreen" == "true" ]]; then
+      print_success "Mirroring started in ${C_BOLD}fullscreen${C_RESET} mode (background)."
+    else
+      print_success "Mirroring started with ${C_BOLD}default settings${C_RESET} (background)."
+    fi
+  else
+    print_error "scrcpy failed to start. Run 'scrcpy' directly to inspect logs."
+    return 1
+  fi
+}
+
+# ── Subcommands ───────────────────────────────────────────────────────────────
+box_row() {
+  local content="${1:-}"
+  local inner_width=70
+  local w
+  w="$(visual_width "$content")"
+  local pad=$(( inner_width - w ))
+  if (( pad < 0 )); then
+    pad=0
+  fi
+  printf '%s│%s%s%*s%s│%s\n' "$C_BLUE" "$C_RESET" "$content" "$pad" "" "$C_BLUE" "$C_RESET"
+}
+
+cmd_help() {
+  printf '\n'
+  printf '%s╭──────────────────────────────────────────────────────────────────────╮%s\n' "$C_BLUE" "$C_RESET"
+  box_row "  ${C_BOLD}${C_WHITE}pns${C_RESET} ${C_GRAY}— Phone Screen${C_RESET}   Effortless Android mirroring over USB or Wi-Fi"
+  printf '%s├──────────────────────────────────────────────────────────────────────┤%s\n' "$C_BLUE" "$C_RESET"
+  box_row ""
+  box_row "  ${C_BOLD}${C_CYAN}USAGE${C_RESET}"
+  box_row "    pns [command | flags]"
+  box_row ""
+  box_row "  ${C_BOLD}${C_CYAN}COMMANDS${C_RESET}"
+  box_row "    ${C_BOLD}pns${C_RESET}              Connect via USB/QR pairing & launch scrcpy"
+  box_row "    ${C_BOLD}pns -f${C_RESET}           Connect & launch scrcpy in fullscreen mode"
+  box_row "    ${C_BOLD}pns status${C_RESET}       Show connected devices & mirroring status"
+  box_row "    ${C_BOLD}pns stop${C_RESET}         Stop background scrcpy (-d drops Wi-Fi adb)"
+  box_row "    ${C_BOLD}pns help${C_RESET}         Show this help screen (-h, --help)"
+  box_row ""
+  box_row "  ${C_BOLD}${C_CYAN}QUICK WIRELESS SETUP${C_RESET}"
+  box_row "    1. On Android: Settings → Developer options → Wireless debugging"
+  box_row "    2. Run ${C_BOLD}pns${C_RESET} and tap ${C_BOLD}Pair device with QR code${C_RESET} on your phone"
+  box_row "    3. Scan the centered QR code — scrcpy opens automatically"
+  box_row ""
+  printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_BLUE" "$C_RESET"
+  printf '\n'
+}
+
+cmd_status() {
+  ensure_adb_server
+  printf '\n'
+  printf '%s╭─ pns status ─────────────────────────────────────────────────────────╮%s\n' "$C_BLUE" "$C_RESET"
+
+  local devices
+  devices="$(get_connected_devices)"
+  if [[ -n "$devices" ]]; then
+    while IFS= read -r line; do
+      local serial transport model
+      serial="$(printf '%s' "$line" | awk '{print $1}')"
+      model="$(printf '%s' "$line" | grep -o 'model:[^ ]*' | cut -d: -f2 || true)"
+      if [[ "$serial" == *":"* || "$serial" == *"_adb-tls-connect"* ]]; then
+        transport="Wi-Fi"
+      else
+        transport="USB"
+      fi
+      box_row "  ${C_GREEN}✔${C_RESET} Device: $(printf '%-26s' "$serial") [${transport}] ${model:+($model)}"
+    done <<< "$devices"
+  else
+    box_row "  ${C_GRAY}○${C_RESET} Device: No active Android devices connected"
+  fi
+
+  local unauth
+  unauth="$(get_unauthorized_devices)"
+  if [[ -n "$unauth" ]]; then
+    box_row "  ${C_YELLOW}▲${C_RESET} Unauthorized: $unauth (accept RSA prompt on phone)"
+  fi
+
+  local scrcpy_pids
+  scrcpy_pids="$(get_scrcpy_pids | tr '\n' ' ' | sed 's/ $//')"
+  if [[ -n "$scrcpy_pids" ]]; then
+    box_row "  ${C_GREEN}✔${C_RESET} scrcpy: Running in background (PID: $scrcpy_pids)"
+  else
+    box_row "  ${C_GRAY}○${C_RESET} scrcpy: Not running"
+  fi
+
+  printf '%s╰──────────────────────────────────────────────────────────────────────╯%s\n' "$C_BLUE" "$C_RESET"
+  printf '\n'
+}
+
+cmd_stop() {
+  local disconnect_wifi="false"
+  for arg in "$@"; do
+    case "$arg" in
+      -d|--disconnect) disconnect_wifi="true" ;;
+    esac
+  done
+
+  local stopped_anything="false"
+  local pids
+  pids="$(get_scrcpy_pids)"
+
+  if [[ -n "$pids" ]]; then
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+    done <<< "$pids"
+    sleep 0.2
+    pids="$(get_scrcpy_pids)"
+    if [[ -n "$pids" ]]; then
+      while IFS= read -r pid; do
+        [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
+      done <<< "$pids"
+    fi
+    print_success "Stopped background scrcpy session."
+    stopped_anything="true"
+  else
+    print_info "No background scrcpy session is running."
+  fi
+
+  local wifi_serials
+  wifi_serials="$(get_wireless_serials)"
+  if [[ -n "$wifi_serials" ]]; then
+    if [[ "$disconnect_wifi" == "true" ]]; then
+      adb disconnect >/dev/null 2>&1 || true
+      print_success "Disconnected wireless adb device(s)."
+      stopped_anything="true"
+    elif [[ -t 0 && -t 1 ]]; then
+      printf '  Disconnect wireless adb device(s) too? [y/N]: '
+      local reply=""
+      read -r reply || true
+      if [[ "$reply" =~ ^[Yy]$ ]]; then
+        adb disconnect >/dev/null 2>&1 || true
+        print_success "Disconnected wireless adb device(s)."
+      fi
+    else
+      print_info "Wireless adb still connected (pass -d / --disconnect to drop it)."
+    fi
+  fi
+
+  if [[ "$stopped_anything" == "false" && -z "$wifi_serials" ]]; then
+    return 0
+  fi
+}
+
+cmd_connect_and_mirror() {
+  local fullscreen="${1:-false}"
+
+  check_dependencies
+  ensure_adb_server
+
+  # 1. Check for unauthorized USB/Wi-Fi devices first
+  local unauth
+  unauth="$(get_unauthorized_devices)"
+  if [[ -n "$unauth" ]]; then
+    print_warn "Device ${C_BOLD}$unauth${C_RESET} is connected but unauthorized."
+    printf '  Unlock your phone and tap %sAllow USB debugging%s, then try again.\n' "$C_BOLD" "$C_RESET"
+    exit 1
+  fi
+
+  # 2. Check if an Android device is already connected
+  local existing_devices
+  existing_devices="$(get_connected_devices)"
+  if [[ -n "$existing_devices" ]]; then
+    local first_serial
+    first_serial="$(printf '%s\n' "$existing_devices" | head -n 1 | awk '{print $1}')"
+    print_success "Found connected device: ${C_BOLD}$first_serial${C_RESET}"
+    launch_scrcpy "$fullscreen"
+    exit $?
+  fi
+
+  # 3. No device connected — start wireless QR pairing flow
+  check_mdns_availability
+
+  local service_name="pns-$(rand_alnum 8)"
+  local password
+  password="$(rand_digits 6)"
+  local qr_payload="WIFI:T:ADB;S:${service_name};P:${password};;"
+
+  # Graceful Ctrl+C handling
+  trap 'printf "\n"; print_warn "Pairing cancelled."; exit 130' INT TERM
+
+  # Clear screen cleanly if interactive terminal for focused QR presentation
+  if [[ -t 1 ]]; then
+    clear 2>/dev/null || true
+  fi
+
+  printf '\n'
+  print_centered_line "${C_BOLD}${C_WHITE}pns — Wireless Android Pairing${C_RESET}"
+  render_centered_qr "$qr_payload"
+  print_centered_line "${C_DIM}On your Android phone, open:${C_RESET}"
+  print_centered_line "${C_BOLD}Developer Options  →  Wireless Debugging  →  Pair device with QR code${C_RESET}"
+  printf '\n'
+  print_centered_line "${C_CYAN}Waiting for QR scan via mDNS... (Ctrl+C to cancel)${C_RESET}"
+  printf '\n'
+
+  # 4. Poll for _adb-tls-pairing._tcp endpoint
+  local pair_endpoint=""
+  local elapsed=0
+  while (( elapsed < PAIR_TIMEOUT )); do
+    pair_endpoint="$(discover_mdns_endpoint "_adb-tls-pairing._tcp" "$service_name" || true)"
+    if [[ -n "$pair_endpoint" ]]; then
+      break
+    fi
+    sleep 1
+    ((elapsed++))
+  done
+
+  if [[ -z "$pair_endpoint" ]]; then
+    print_error "Timed out waiting for wireless pairing service (_adb-tls-pairing._tcp)."
+    printf '  %sTroubleshooting:%s\n' "$C_DIM" "$C_RESET" >&2
+    printf '   • Ensure phone and Linux PC are on the same Wi-Fi network.\n' >&2
+    printf '   • Verify mDNS traffic (UDP 5353) is not blocked by a firewall.\n' >&2
+    printf '   • Ensure avahi-daemon is running: sudo systemctl enable --now avahi-daemon\n' >&2
+    exit 1
+  fi
+
+  print_info "Discovered pairing endpoint ${C_BOLD}$pair_endpoint${C_RESET} — pairing..."
+  local pair_output=""
+  if ! pair_output="$(adb pair "$pair_endpoint" "$password" 2>&1)"; then
+    print_error "Pairing failed: $pair_output"
+    exit 1
+  fi
+  if printf '%s' "$pair_output" | grep -qiE 'failed|error'; then
+    print_error "Pairing failed: $pair_output"
+    exit 1
+  fi
+  print_success "Paired successfully."
+
+  # 5. Discover _adb-tls-connect._tcp endpoint and connect
+  print_info "Discovering wireless adb connection port..."
+  local connect_endpoint=""
+  local pair_ip="${pair_endpoint%:*}"
+  local c_elapsed=0
+
+  while (( c_elapsed < CONNECT_TIMEOUT )); do
+    # First check if adb already auto-connected the device
+    if [[ -n "$(get_connected_devices)" ]]; then
+      break
+    fi
+    connect_endpoint="$(discover_mdns_endpoint "_adb-tls-connect._tcp" || true)"
+    if [[ -n "$connect_endpoint" ]]; then
+      break
+    fi
+    sleep 1
+    ((c_elapsed++))
+  done
+
+  if [[ -z "$(get_connected_devices)" ]]; then
+    if [[ -z "$connect_endpoint" ]]; then
+      print_error "Could not detect _adb-tls-connect._tcp port automatically."
+      printf '  Make sure %sWireless debugging%s toggle remains enabled on your phone.\n' "$C_BOLD" "$C_RESET" >&2
+      exit 1
+    fi
+
+    print_info "Connecting to ${C_BOLD}$connect_endpoint${C_RESET}..."
+    local connect_output=""
+    connect_output="$(adb connect "$connect_endpoint" 2>&1 || true)"
+    if printf '%s' "$connect_output" | grep -qiE 'failed|unable|refused'; then
+      # Fallback: try pairing IP with discovered connect port if mDNS returned an IPv6/hostname mismatch
+      local connect_port="${connect_endpoint##*:}"
+      if [[ -n "$pair_ip" && -n "$connect_port" && "$connect_endpoint" != "$pair_ip:$connect_port" ]]; then
+        connect_output="$(adb connect "${pair_ip}:${connect_port}" 2>&1 || true)"
+      fi
+    fi
+
+    # Wait briefly for device status to settle
+    local wait_ready=0
+    while (( wait_ready < 5 )); do
+      if [[ -n "$(get_connected_devices)" ]]; then
+        break
+      fi
+      sleep 1
+      ((wait_ready++))
+    done
+
+    if [[ -z "$(get_connected_devices)" ]]; then
+      print_error "Failed to establish adb connection: $connect_output"
+      exit 1
+    fi
+  fi
+
+  local connected_serial
+  connected_serial="$(get_connected_devices | head -n 1 | awk '{print $1}')"
+  print_success "Connected to ${C_BOLD}$connected_serial${C_RESET}"
+
+  # 6. Launch scrcpy detached in the background
+  trap - INT TERM
+  launch_scrcpy "$fullscreen"
+}
+
+# ── Entrypoint ────────────────────────────────────────────────────────────────
+main() {
+  local arg="${1:-}"
+  case "$arg" in
+    "")
+      cmd_connect_and_mirror "false"
+      ;;
+    -f|--fullscreen)
+      cmd_connect_and_mirror "true"
+      ;;
+    status)
+      cmd_status
+      ;;
+    stop)
+      shift
+      cmd_stop "$@"
+      ;;
+    help|-h|--help)
+      cmd_help
+      ;;
+    version|-v|--version)
+      printf 'pns %s\n' "$PNS_VERSION"
+      ;;
+    *)
+      print_error "Unknown command or option: ${C_BOLD}$arg${C_RESET}"
+      printf '  Run %spns help%s to see available commands.\n' "$C_BOLD" "$C_RESET" >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
