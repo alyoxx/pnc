@@ -112,9 +112,18 @@ check_dependencies() {
 }
 
 ensure_adb_server() {
-  # Enable Openscreen mDNS backend if available so `adb mdns services` works reliably
   export ADB_MDNS_OPENSCREEN="${ADB_MDNS_OPENSCREEN:-1}"
   adb start-server >/dev/null 2>&1 || true
+
+  # If no device is attached and adb's daemon lacks Openscreen mDNS, restart it cleanly
+  if [[ -z "$(get_connected_devices)" ]]; then
+    local mdns_check
+    mdns_check="$(adb mdns check 2>&1 || true)"
+    if printf '%s' "$mdns_check" | grep -qiE 'disabled|error|unavailable|not supported'; then
+      adb kill-server >/dev/null 2>&1 || true
+      ADB_MDNS_OPENSCREEN=1 adb start-server >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 get_connected_devices() {
@@ -129,82 +138,221 @@ get_wireless_serials() {
   adb devices 2>/dev/null | awk 'NR>1 && $2=="device" && ($1 ~ /:/ || $1 ~ /_adb-tls-connect/) {print $1}'
 }
 
-# ── mDNS Discovery ────────────────────────────────────────────────────────────
-# Outputs "<ip>:<port>" for the requested mDNS service type:
-#   _adb-tls-pairing._tcp  or  _adb-tls-connect._tcp
-discover_mdns_endpoint() {
+run_unbuffered() {
+  if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -oL -eL "$@"
+  else
+    "$@"
+  fi
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+# ── Fast mDNS Endpoint Helpers ────────────────────────────────────────────────
+query_adb_mdns_endpoint() {
   local service_type="$1"
   local preferred_name="${2:-}"
+  local preferred_ip="${3:-}"
   local mdns_out=""
   local endpoint=""
 
-  # 1. Primary: adb mdns services (prefer IPv4 first)
   mdns_out="$(adb mdns services 2>/dev/null || true)"
-  if [[ -n "$mdns_out" ]]; then
-    if [[ -n "$preferred_name" ]]; then
-      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v name="$preferred_name" '
-        index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
-      ')"
-      if [[ -z "$endpoint" ]]; then
-        endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v name="$preferred_name" '
-          index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /:[0-9]+$/ { print $NF; exit }
-        ')"
-      fi
-    fi
-    if [[ -z "$endpoint" ]]; then
-      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
-        index($0, svc) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
-      ')"
-    fi
-    if [[ -z "$endpoint" ]]; then
-      endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
-        index($0, svc) > 0 && $NF ~ /:[0-9]+$/ { print $NF; exit }
-      ')"
-    fi
+  [[ -z "$mdns_out" ]] && return 1
+
+  if [[ -n "$preferred_name" ]]; then
+    endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v name="$preferred_name" '
+      index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+    ')"
     if [[ -n "$endpoint" ]]; then
       printf '%s\n' "$endpoint"
       return 0
     fi
   fi
 
-  # 2. Fallback: avahi-browse (if installed and avahi-daemon is running)
-  if command -v avahi-browse >/dev/null 2>&1; then
-    local avahi_out=""
-    avahi_out="$(avahi-browse -rtp "$service_type" 2>/dev/null || true)"
-    if [[ -n "$avahi_out" ]]; then
-      if [[ -n "$preferred_name" ]]; then
-        endpoint="$(printf '%s\n' "$avahi_out" | awk -F';' -v name="$preferred_name" '
-          $1 == "=" && $3 == "IPv4" && index($4, name) > 0 && $8 != "" && $9 ~ /^[0-9]+$/ {
-            print $8 ":" $9; exit
-          }
-        ')"
-      fi
-      if [[ -z "$endpoint" ]]; then
-        endpoint="$(printf '%s\n' "$avahi_out" | awk -F';' '
-          $1 == "=" && $3 == "IPv4" && $8 != "" && $9 ~ /^[0-9]+$/ {
-            print $8 ":" $9; exit
-          }
-        ')"
-      fi
-      if [[ -n "$endpoint" ]]; then
-        printf '%s\n' "$endpoint"
-        return 0
-      fi
+  if [[ -n "$preferred_ip" ]]; then
+    endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" -v ip="$preferred_ip" '
+      index($0, svc) > 0 && index($0, ip ":") == 1 || (index($0, svc) > 0 && $NF ~ ("^" ip ":[0-9]+$")) { print $NF; exit }
+    ')"
+    if [[ -n "$endpoint" ]]; then
+      printf '%s\n' "$endpoint"
+      return 0
     fi
   fi
+
+  endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
+    index($0, svc) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+  ')"
+  if [[ -z "$endpoint" ]]; then
+    endpoint="$(printf '%s\n' "$mdns_out" | awk -v svc="$service_type" '
+      index($0, svc) > 0 && $NF ~ /:[0-9]+$/ { print $NF; exit }
+    ')"
+  fi
+
+  if [[ -n "$endpoint" ]]; then
+    printf '%s\n' "$endpoint"
+    return 0
+  fi
+  return 1
+}
+
+# Fast reconnect path (<1s) if phone was previously paired & Wireless Debugging is ON
+try_quick_wifi_reconnect() {
+  local candidates=()
+  local ep=""
+
+  # 1. Instant check via adb mdns services (~15ms)
+  ep="$(query_adb_mdns_endpoint "_adb-tls-connect._tcp" || true)"
+  [[ -n "$ep" ]] && candidates+=("$ep")
+
+  # 2. If none yet and avahi-browse is available, listen up to 0.4s for cached/live _adb-tls-connect._tcp
+  if (( ${#candidates[@]} == 0 )) && command -v avahi-browse >/dev/null 2>&1; then
+    local avahi_out=""
+    if command -v stdbuf >/dev/null 2>&1; then
+      avahi_out="$(run_with_timeout 0.4 stdbuf -oL -eL avahi-browse -rp _adb-tls-connect._tcp 2>/dev/null || true)"
+    else
+      avahi_out="$(run_with_timeout 0.4 avahi-browse -rp _adb-tls-connect._tcp 2>/dev/null || true)"
+    fi
+    if [[ -n "$avahi_out" ]]; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] && candidates+=("$line")
+      done < <(printf '%s\n' "$avahi_out" | awk -F';' '
+        $1 == "=" && $3 == "IPv4" && $8 != "" && $9 ~ /^[0-9]+$/ { print $8 ":" $9 }
+      ' | awk '!seen[$0]++')
+    fi
+  fi
+
+  for ep in "${candidates[@]}"; do
+    run_with_timeout 1.5 adb connect "$ep" >/dev/null 2>&1 || true
+    if [[ -n "$(get_connected_devices)" ]]; then
+      return 0
+    fi
+  done
 
   return 1
 }
 
-check_mdns_availability() {
-  local mdns_check
-  mdns_check="$(adb mdns check 2>&1 || true)"
-  if printf '%s' "$mdns_check" | grep -qiE 'disabled|error|not supported'; then
-    if ! command -v avahi-browse >/dev/null 2>&1; then
-      print_warn "ADB mDNS reported an issue and avahi-browse is not installed."
-      printf '  %sTip:%s Install avahi-utils and ensure avahi-daemon is running for automatic discovery.\n' "$C_DIM" "$C_RESET" >&2
+# Runtime watcher management for instant QR pairing
+PNS_RUN_DIR=""
+PNS_BG_PIDS=()
+
+cleanup_runtime() {
+  local pid
+  for pid in "${PNS_BG_PIDS[@]:-}"; do
+    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  done
+  PNS_BG_PIDS=()
+  if [[ -n "${PNS_RUN_DIR:-}" && -d "$PNS_RUN_DIR" ]]; then
+    rm -rf "$PNS_RUN_DIR"
+  fi
+}
+
+start_mdns_watchers() {
+  local service_name="$1"
+  PNS_RUN_DIR="$(mktemp -d)"
+  PNS_BG_PIDS=()
+
+  local pair_file="$PNS_RUN_DIR/pair_found"
+  local conn_file="$PNS_RUN_DIR/connect_found"
+  local seen_file="$PNS_RUN_DIR/seen_pairing"
+
+  # Snapshot pre-existing _adb-tls-pairing._tcp endpoints so stale entries are ignored
+  adb mdns services 2>/dev/null | awk '
+    index($0, "_adb-tls-pairing._tcp") > 0 && $NF ~ /:[0-9]+$/ { print $NF }
+  ' > "$seen_file" 2>/dev/null || true
+
+  if command -v avahi-browse >/dev/null 2>&1; then
+    local pair_fifo="$PNS_RUN_DIR/pair.fifo"
+    local conn_fifo="$PNS_RUN_DIR/conn.fifo"
+    mkfifo "$pair_fifo" "$conn_fifo"
+
+    # Stream A: Instant D-Bus multicast listener for pairing (unbuffered, no -t wait)
+    run_unbuffered avahi-browse -rp _adb-tls-pairing._tcp >"$pair_fifo" 2>/dev/null &
+    PNS_BG_PIDS+=("$!")
+
+    (
+      while IFS=';' read -r ev iface proto name type domain host ip port rest; do
+        [[ "$ev" == "=" && "$proto" == "IPv4" && -n "$ip" && "$port" =~ ^[0-9]+$ ]] || continue
+        local ep="${ip}:${port}"
+        if [[ "$name" == *"$service_name"* ]] || ! grep -qxF "$ep" "$seen_file" 2>/dev/null; then
+          printf '%s\n' "$ep" > "$pair_file"
+          break
+        fi
+      done < "$pair_fifo"
+    ) &
+    PNS_BG_PIDS+=("$!")
+
+    # Stream B: Prefetch _adb-tls-connect._tcp simultaneously so connect port is ready at 0ms
+    run_unbuffered avahi-browse -rp _adb-tls-connect._tcp >"$conn_fifo" 2>/dev/null &
+    PNS_BG_PIDS+=("$!")
+
+    (
+      while IFS=';' read -r ev iface proto name type domain host ip port rest; do
+        [[ "$ev" == "=" && "$proto" == "IPv4" && -n "$ip" && "$port" =~ ^[0-9]+$ ]] || continue
+        printf '%s:%s\n' "$ip" "$port" >> "$conn_file"
+      done < "$conn_fifo"
+    ) &
+    PNS_BG_PIDS+=("$!")
+  fi
+
+  # Stream C: Tight 150ms adb mdns services watcher in parallel
+  (
+    while [[ ! -s "$pair_file" ]]; do
+      local mdns_out=""
+      mdns_out="$(adb mdns services 2>/dev/null || true)"
+      if [[ -n "$mdns_out" ]]; then
+        local match=""
+        match="$(printf '%s\n' "$mdns_out" | awk -v svc="_adb-tls-pairing._tcp" -v name="$service_name" '
+          index($0, svc) > 0 && index($0, name) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+        ')"
+        if [[ -z "$match" ]]; then
+          match="$(printf '%s\n' "$mdns_out" | awk -v svc="_adb-tls-pairing._tcp" '
+            index($0, svc) > 0 && $NF ~ /:[0-9]+$/ { print $NF }
+          ' | grep -vxFf "$seen_file" 2>/dev/null | head -n 1 || true)"
+        fi
+        if [[ -n "$match" ]]; then
+          printf '%s\n' "$match" > "$pair_file"
+          break
+        fi
+
+        local conn_ep=""
+        conn_ep="$(printf '%s\n' "$mdns_out" | awk -v svc="_adb-tls-connect._tcp" '
+          index($0, svc) > 0 && $NF ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+$/ { print $NF; exit }
+        ')"
+        [[ -n "$conn_ep" ]] && printf '%s\n' "$conn_ep" >> "$conn_file"
+      fi
+      sleep 0.15
+    done
+  ) &
+  PNS_BG_PIDS+=("$!")
+}
+
+pick_prefetched_connect_endpoint() {
+  local pair_ip="${1:-}"
+  local conn_file="$PNS_RUN_DIR/connect_found"
+  local ep=""
+
+  if [[ -s "$conn_file" ]]; then
+    if [[ -n "$pair_ip" ]]; then
+      ep="$(awk -v ip="$pair_ip" 'index($0, ip ":") == 1 { val=$0 } END { if (val != "") print val }' "$conn_file" 2>/dev/null || true)"
+    fi
+    if [[ -z "$ep" ]]; then
+      ep="$(tail -n 1 "$conn_file" 2>/dev/null || true)"
+    fi
+    if [[ -n "$ep" ]]; then
+      printf '%s\n' "$ep"
+      return 0
     fi
   fi
+
+  query_adb_mdns_endpoint "_adb-tls-connect._tcp" "" "$pair_ip"
 }
 
 # ── QR Code Rendering ─────────────────────────────────────────────────────────
@@ -266,7 +414,7 @@ launch_scrcpy() {
   disown "$scrcpy_pid" 2>/dev/null || true
 
   # Brief verification that process started
-  sleep 0.3
+  sleep 0.15
   if kill -0 "$scrcpy_pid" 2>/dev/null || [[ -n "$(get_scrcpy_pids)" ]]; then
     if [[ "$fullscreen" == "true" ]]; then
       print_success "Mirroring started in ${C_BOLD}fullscreen${C_RESET} mode (background)."
@@ -414,6 +562,7 @@ cmd_stop() {
 
 cmd_connect_and_mirror() {
   local fullscreen="${1:-false}"
+  local force_pair="${2:-false}"
 
   check_dependencies
   ensure_adb_server
@@ -430,7 +579,7 @@ cmd_connect_and_mirror() {
   # 2. Check if an Android device is already connected
   local existing_devices
   existing_devices="$(get_connected_devices)"
-  if [[ -n "$existing_devices" ]]; then
+  if [[ -n "$existing_devices" && "$force_pair" != "true" ]]; then
     local first_serial
     first_serial="$(printf '%s\n' "$existing_devices" | head -n 1 | awk '{print $1}')"
     print_success "Found connected device: ${C_BOLD}$first_serial${C_RESET}"
@@ -438,18 +587,29 @@ cmd_connect_and_mirror() {
     exit $?
   fi
 
-  # 3. No device connected — start wireless QR pairing flow
-  check_mdns_availability
+  # 3. Fast reconnect path (<1s) for previously-paired wireless devices
+  if [[ "$force_pair" != "true" ]]; then
+    if try_quick_wifi_reconnect; then
+      local reconnected_serial
+      reconnected_serial="$(get_connected_devices | head -n 1 | awk '{print $1}')"
+      print_success "Auto-connected to paired device: ${C_BOLD}$reconnected_serial${C_RESET}"
+      launch_scrcpy "$fullscreen"
+      exit $?
+    fi
+  fi
 
-  local service_name="pns-$(rand_alnum 8)"
+  # 4. No paired device reachable — start instant streaming QR pairing flow
+  local service_name="studio$(rand_alnum 8)"
   local password
   password="$(rand_digits 6)"
   local qr_payload="WIFI:T:ADB;S:${service_name};P:${password};;"
 
-  # Graceful Ctrl+C handling
-  trap 'printf "\n"; print_warn "Pairing cancelled."; exit 130' INT TERM
+  trap 'cleanup_runtime' EXIT
+  trap 'cleanup_runtime; printf "\n"; print_warn "Pairing cancelled."; exit 130' INT TERM
 
-  # Clear screen cleanly if interactive terminal for focused QR presentation
+  # Start streaming mDNS watchers BEFORE rendering QR so zero events are missed
+  start_mdns_watchers "$service_name"
+
   if [[ -t 1 ]]; then
     clear 2>/dev/null || true
   fi
@@ -460,22 +620,26 @@ cmd_connect_and_mirror() {
   print_centered_line "${C_DIM}On your Android phone, open:${C_RESET}"
   print_centered_line "${C_BOLD}Developer Options  →  Wireless Debugging  →  Pair device with QR code${C_RESET}"
   printf '\n'
-  print_centered_line "${C_CYAN}Waiting for QR scan via mDNS... (Ctrl+C to cancel)${C_RESET}"
+  print_centered_line "${C_CYAN}Listening via mDNS stream... (Ctrl+C to cancel)${C_RESET}"
   printf '\n'
 
-  # 4. Poll for _adb-tls-pairing._tcp endpoint
+  # 5. Wait in tight 100ms checks for instant pairing trigger
   local pair_endpoint=""
-  local elapsed=0
-  while (( elapsed < PAIR_TIMEOUT )); do
-    pair_endpoint="$(discover_mdns_endpoint "_adb-tls-pairing._tcp" "$service_name" || true)"
-    if [[ -n "$pair_endpoint" ]]; then
-      break
+  local pair_file="$PNS_RUN_DIR/pair_found"
+  local max_ticks=$(( PAIR_TIMEOUT * 10 ))
+  local tick=0
+
+  while (( tick < max_ticks )); do
+    if [[ -s "$pair_file" ]]; then
+      pair_endpoint="$(head -n 1 "$pair_file" | tr -d '[:space:]')"
+      [[ -n "$pair_endpoint" ]] && break
     fi
-    sleep 1
-    ((elapsed++))
+    sleep 0.1
+    ((tick++))
   done
 
   if [[ -z "$pair_endpoint" ]]; then
+    cleanup_runtime
     print_error "Timed out waiting for wireless pairing service (_adb-tls-pairing._tcp)."
     printf '  %sTroubleshooting:%s\n' "$C_DIM" "$C_RESET" >&2
     printf '   • Ensure phone and Linux PC are on the same Wi-Fi network.\n' >&2
@@ -486,75 +650,78 @@ cmd_connect_and_mirror() {
 
   print_info "Discovered pairing endpoint ${C_BOLD}$pair_endpoint${C_RESET} — pairing..."
   local pair_output=""
-  if ! pair_output="$(adb pair "$pair_endpoint" "$password" 2>&1)"; then
+  if ! pair_output="$(run_with_timeout 8 adb pair "$pair_endpoint" "$password" 2>&1)"; then
+    cleanup_runtime
     print_error "Pairing failed: $pair_output"
     exit 1
   fi
   if printf '%s' "$pair_output" | grep -qiE 'failed|error'; then
+    cleanup_runtime
     print_error "Pairing failed: $pair_output"
     exit 1
   fi
   print_success "Paired successfully."
 
-  # 5. Discover _adb-tls-connect._tcp endpoint and connect
-  print_info "Discovering wireless adb connection port..."
+  # 6. Connect using prefetched _adb-tls-connect._tcp endpoint (or 100ms fast wait)
+  print_info "Connecting wireless adb..."
   local connect_endpoint=""
   local pair_ip="${pair_endpoint%:*}"
-  local c_elapsed=0
+  local c_ticks=$(( CONNECT_TIMEOUT * 10 ))
+  local c_tick=0
 
-  while (( c_elapsed < CONNECT_TIMEOUT )); do
-    # First check if adb already auto-connected the device
+  while (( c_tick < c_ticks )); do
     if [[ -n "$(get_connected_devices)" ]]; then
       break
     fi
-    connect_endpoint="$(discover_mdns_endpoint "_adb-tls-connect._tcp" || true)"
+    connect_endpoint="$(pick_prefetched_connect_endpoint "$pair_ip" || true)"
     if [[ -n "$connect_endpoint" ]]; then
       break
     fi
-    sleep 1
-    ((c_elapsed++))
+    sleep 0.1
+    ((c_tick++))
   done
 
   if [[ -z "$(get_connected_devices)" ]]; then
     if [[ -z "$connect_endpoint" ]]; then
+      cleanup_runtime
       print_error "Could not detect _adb-tls-connect._tcp port automatically."
       printf '  Make sure %sWireless debugging%s toggle remains enabled on your phone.\n' "$C_BOLD" "$C_RESET" >&2
       exit 1
     fi
 
-    print_info "Connecting to ${C_BOLD}$connect_endpoint${C_RESET}..."
     local connect_output=""
-    connect_output="$(adb connect "$connect_endpoint" 2>&1 || true)"
+    connect_output="$(run_with_timeout 4 adb connect "$connect_endpoint" 2>&1 || true)"
     if printf '%s' "$connect_output" | grep -qiE 'failed|unable|refused'; then
-      # Fallback: try pairing IP with discovered connect port if mDNS returned an IPv6/hostname mismatch
       local connect_port="${connect_endpoint##*:}"
       if [[ -n "$pair_ip" && -n "$connect_port" && "$connect_endpoint" != "$pair_ip:$connect_port" ]]; then
-        connect_output="$(adb connect "${pair_ip}:${connect_port}" 2>&1 || true)"
+        connect_output="$(run_with_timeout 4 adb connect "${pair_ip}:${connect_port}" 2>&1 || true)"
       fi
     fi
 
-    # Wait briefly for device status to settle
-    local wait_ready=0
-    while (( wait_ready < 5 )); do
+    local wait_ticks=0
+    while (( wait_ticks < 30 )); do
       if [[ -n "$(get_connected_devices)" ]]; then
         break
       fi
-      sleep 1
-      ((wait_ready++))
+      sleep 0.1
+      ((wait_ticks++))
     done
 
     if [[ -z "$(get_connected_devices)" ]]; then
+      cleanup_runtime
       print_error "Failed to establish adb connection: $connect_output"
       exit 1
     fi
   fi
 
+  cleanup_runtime
+  trap - EXIT INT TERM
+
   local connected_serial
   connected_serial="$(get_connected_devices | head -n 1 | awk '{print $1}')"
   print_success "Connected to ${C_BOLD}$connected_serial${C_RESET}"
 
-  # 6. Launch scrcpy detached in the background
-  trap - INT TERM
+  # 7. Launch scrcpy detached in the background
   launch_scrcpy "$fullscreen"
 }
 
@@ -563,10 +730,13 @@ main() {
   local arg="${1:-}"
   case "$arg" in
     "")
-      cmd_connect_and_mirror "false"
+      cmd_connect_and_mirror "false" "false"
       ;;
     -f|--fullscreen)
-      cmd_connect_and_mirror "true"
+      cmd_connect_and_mirror "true" "false"
+      ;;
+    pair|--pair)
+      cmd_connect_and_mirror "false" "true"
       ;;
     status)
       cmd_status
